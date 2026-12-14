@@ -513,6 +513,9 @@ func TestPreserveIdentifierFields(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), `identifier field "id" does not exist`) {
 			t.Fatalf("expected missing identifier field error, got %v", err)
 		}
+		if !strings.Contains(err.Error(), `identifier_fields = []`) {
+			t.Fatalf("expected error to mention identifier_fields = [], got %v", err)
+		}
 	})
 }
 

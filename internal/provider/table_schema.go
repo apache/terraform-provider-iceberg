@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/apache/iceberg-go"
@@ -185,11 +184,11 @@ func (s icebergTableSchema) resolveIdentifierFieldIDs() ([]int64, error) {
 	for _, name := range names {
 		id, ok := byName[name]
 		if !ok {
-			return nil, fmt.Errorf("identifier field %q does not exist", name)
+			return nil, fmt.Errorf("identifier field %q does not exist; set identifier_fields = [] to drop row identity", name)
 		}
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 
 	return ids, nil
 }
@@ -291,23 +290,12 @@ func validateIdentifierParentChain(schema *iceberg.Schema, id int, name string) 
 // identifierFieldIDsEqual reports whether two identifier-field-id slices name the
 // same fields, independent of element order.
 func identifierFieldIDsEqual(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	if len(a) == 0 {
-		return true
-	}
-	ac := append([]int(nil), a...)
-	bc := append([]int(nil), b...)
-	sort.Ints(ac)
-	sort.Ints(bc)
-	for i := range ac {
-		if ac[i] != bc[i] {
-			return false
-		}
-	}
+	ac := slices.Clone(a)
+	bc := slices.Clone(b)
+	slices.Sort(ac)
+	slices.Sort(bc)
 
-	return true
+	return slices.Equal(ac, bc)
 }
 
 func (s *icebergTableSchema) ToIceberg() (*iceberg.Schema, error) {
