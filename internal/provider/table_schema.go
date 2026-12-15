@@ -361,6 +361,78 @@ func validateNewFieldIDs(metadata table.Metadata, planned *iceberg.Schema) error
 	return nil
 }
 
+// resolvePartitionFieldIDs checks and fills in the ids of planned partition
+// fields against every spec the table has had. An explicit id the table has
+// already assigned must keep its source ids and transform, and any other
+// explicit id must be above last-partition-id. A field without an id gets the
+// id the table already uses for its source ids and transform, or else the next
+// unused id.
+func resolvePartitionFieldIDs(metadata table.Metadata, fields []icebergTablePartitionField) error {
+	type assigned struct {
+		name string
+		key  string
+	}
+	pastByID := map[int]assigned{}
+	idByKey := map[string]int{}
+	lastID := iceberg.PartitionDataIDStart - 1
+	if id := metadata.LastPartitionSpecID(); id != nil {
+		lastID = max(lastID, *id)
+	}
+	for _, spec := range metadata.PartitionSpecs() {
+		for _, f := range spec.Fields() {
+			key := fmt.Sprintf("%s%v", f.Transform, f.SourceIDs)
+			pastByID[f.FieldID] = assigned{name: f.Name, key: key}
+			idByKey[key] = f.FieldID
+			lastID = max(lastID, f.FieldID)
+		}
+	}
+
+	keys := make([]string, len(fields))
+	used := map[int]bool{}
+	for i, f := range fields {
+		transform, err := iceberg.ParseTransform(f.Transform)
+		if err != nil {
+			return fmt.Errorf("partition field %q: %w", f.Name, err)
+		}
+		keys[i] = fmt.Sprintf("%s%v", transform, f.SourceIDs)
+
+		if !hasPartitionFieldID(f) {
+			continue
+		}
+		id := int(f.FieldID.ValueInt64())
+		if past, ok := pastByID[id]; ok {
+			if past.key != keys[i] {
+				return fmt.Errorf("partition field %q has id %d, which belonged to partition field %q with a different source or transform; partition field ids cannot be reused", f.Name, id, past.name)
+			}
+		} else if id <= lastID {
+			return fmt.Errorf("partition field %q has id %d, which the table has already assigned; new partition fields need ids above the last-partition-id %d", f.Name, id, lastID)
+		}
+		used[id] = true
+	}
+
+	for i := range fields {
+		if hasPartitionFieldID(fields[i]) {
+			continue
+		}
+		id, ok := idByKey[keys[i]]
+		if !ok || used[id] {
+			for lastID++; used[lastID]; lastID++ {
+			}
+			id = lastID
+		}
+		fields[i].FieldID = types.Int64Value(int64(id))
+		used[id] = true
+	}
+
+	return nil
+}
+
+// hasPartitionFieldID reports whether the field sets an id. Iceberg treats 0
+// as unassigned.
+func hasPartitionFieldID(f icebergTablePartitionField) bool {
+	return !f.FieldID.IsNull() && !f.FieldID.IsUnknown() && f.FieldID.ValueInt64() != 0
+}
+
 func validateFieldEvolution(cur, plan iceberg.NestedField) error {
 	if !cur.Required && plan.Required {
 		return fmt.Errorf("field %q (id %d): changing a field from optional to required is not an allowed schema evolution", cur.Name, cur.ID)

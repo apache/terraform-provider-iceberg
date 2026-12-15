@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -908,6 +909,8 @@ func TestAccIcebergTablePartitionSpecAndSortOrder(t *testing.T) {
 					resource.TestCheckResourceAttr("iceberg_table.test", "name", tableName),
 					resource.TestCheckResourceAttr("iceberg_table.test", "partition_spec.fields.#", "1"),
 					resource.TestCheckResourceAttr("iceberg_table.test", "partition_spec.fields.0.transform", "bucket[32]"),
+					// A different transform is a new partition field, so it gets a new id.
+					resource.TestCheckResourceAttr("iceberg_table.test", "partition_spec.fields.0.field_id", "1001"),
 					resource.TestCheckResourceAttr("iceberg_table.test", "sort_order.fields.#", "1"),
 					resource.TestCheckResourceAttr("iceberg_table.test", "sort_order.fields.0.direction", "desc"),
 				),
@@ -1011,7 +1014,6 @@ resource "iceberg_table" "test" {
     fields = [
       {
         source_ids = [1]
-        field_id   = 1000
         name       = "id_bucket"
         transform  = "%s"
       }
@@ -1519,6 +1521,108 @@ func TestCalculatePartitionUpdatesReusesExistingSpec(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A partition field id names one source and transform for the table's
+// lifetime, including after the field is dropped from the default spec.
+func TestCalculatePartitionUpdatesPartitionFieldIDs(t *testing.T) {
+	// Make the unpartitioned spec the default, so ts_day (id 1000) is dropped.
+	dropped := strings.Replace(historyMetadata, `"default-spec-id": 1`, `"default-spec-id": 0`, 1)
+	meta, err := table.ParseMetadataString(dropped)
+	if err != nil {
+		t.Fatalf("parse metadata: %v", err)
+	}
+	tbl := table.New(table.Identifier{"db", "t"}, meta, "s3://bucket/t/metadata/v1.json", nil, nil)
+	r := &icebergTableResource{}
+
+	cases := map[string]struct {
+		plan    string
+		wantIDs []int
+		wantErr bool
+	}{
+		"dropped id for a different transform": {
+			plan:    `{"fields": [{"source-ids": [2], "field-id": 1000, "name": "ts_hour", "transform": "hour"}]}`,
+			wantErr: true,
+		},
+		"dropped id for a different source": {
+			plan:    `{"fields": [{"source-ids": [1], "field-id": 1000, "name": "id_day", "transform": "day"}]}`,
+			wantErr: true,
+		},
+		"unused id at or below last-partition-id": {
+			plan:    `{"fields": [{"source-ids": [1], "field-id": 999, "name": "id_b", "transform": "bucket[4]"}]}`,
+			wantErr: true,
+		},
+		"dropped id for the same field renamed": {
+			plan:    `{"fields": [{"source-ids": [2], "field-id": 1000, "name": "day", "transform": "day"}]}`,
+			wantIDs: []int{1000},
+		},
+		"new id above last-partition-id": {
+			plan:    `{"fields": [{"source-ids": [1], "field-id": 1005, "name": "id_b", "transform": "bucket[4]"}]}`,
+			wantIDs: []int{1005},
+		},
+		"omitted ids reuse or allocate": {
+			plan: `{"fields": [
+  {"source-ids": [1], "name": "id_b", "transform": "bucket[4]"},
+  {"source-ids": [2], "name": "day", "transform": "day"}]}`,
+			wantIDs: []int{1001, 1000},
+		},
+		"omitted id skips an explicit one": {
+			plan: `{"fields": [
+  {"source-ids": [1], "name": "id_b", "transform": "bucket[4]"},
+  {"source-ids": [2], "field-id": 1001, "name": "ts_hour", "transform": "hour"}]}`,
+			wantIDs: []int{1002, 1001},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var diags diag.Diagnostics
+			plan := &icebergTableResourceModel{PartitionSpec: specObject(t, tc.plan)}
+			updates := r.calculatePartitionUpdates(context.Background(), plan, tbl, &diags)
+			if diags.HasError() != tc.wantErr {
+				t.Fatalf("diagnostics = %v, wantErr %v", diags, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if got := addedSpecFieldIDs(t, updates); !slices.Equal(got, tc.wantIDs) {
+				t.Errorf("field ids = %v, want %v", got, tc.wantIDs)
+			}
+		})
+	}
+}
+
+// addedSpecFieldIDs returns the field ids of the spec in an add-spec update.
+func addedSpecFieldIDs(t *testing.T, updates []table.Update) []int {
+	t.Helper()
+	b, err := json.Marshal(updates)
+	if err != nil {
+		t.Fatalf("marshal updates: %v", err)
+	}
+	var raw []struct {
+		Action string `json:"action"`
+		Spec   struct {
+			Fields []struct {
+				FieldID int `json:"field-id"`
+			} `json:"fields"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatalf("unmarshal updates: %v", err)
+	}
+	for _, u := range raw {
+		if u.Action == "add-spec" {
+			var ids []int
+			for _, f := range u.Spec.Fields {
+				ids = append(ids, f.FieldID)
+			}
+
+			return ids
+		}
+	}
+	t.Fatalf("no add-spec update in %s", b)
+
+	return nil
 }
 
 func TestCalculateSortOrderUpdatesReusesExistingOrder(t *testing.T) {

@@ -549,6 +549,16 @@ func (r *icebergTableResource) calculatePartitionUpdates(ctx context.Context, pl
 			return nil
 		}
 
+		// v1 assigns partition field ids sequentially from 1000 in every spec,
+		// so only v2+ ids identify a field across specs.
+		if tbl.Metadata().Version() >= 2 {
+			if err := resolvePartitionFieldIDs(tbl.Metadata(), planSpec.Fields); err != nil {
+				diags.AddError("invalid partition field id", err.Error())
+
+				return nil
+			}
+		}
+
 		spec, err := planSpec.ToIceberg()
 		if err != nil {
 			diags.AddError("failed to convert partition spec", err.Error())
