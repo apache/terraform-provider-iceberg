@@ -164,6 +164,7 @@ and sort order at it.
 
 ### Optional
 
+- `location` (String) The base location of the table. If omitted, the catalog chooses it; some catalogs, such as AWS Glue, require it to create a table. Changing it updates the table in place: new files are written to the new location, and existing files are not moved.
 - `partition_spec` (Attributes) The partition spec of the table. (see [below for nested schema](#nestedatt--partition_spec))
 - `sort_order` (Attributes) The sort order of the table. (see [below for nested schema](#nestedatt--sort_order))
 - `user_properties` (Map of String) User-defined properties for the table.

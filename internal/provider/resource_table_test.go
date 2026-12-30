@@ -2275,3 +2275,118 @@ resource "iceberg_table" "test" {
 }
 `, tableName, strings.Join(partitions, ",\n      "), strings.Join(sorts, ",\n      "))
 }
+
+func TestAccIcebergTableLocation(t *testing.T) {
+	catalogURI := os.Getenv("ICEBERG_CATALOG_URI")
+	if catalogURI == "" {
+		catalogURI = "http://localhost:8181"
+	}
+
+	providerCfg := fmt.Sprintf(providerConfig, catalogURI)
+
+	const (
+		first  = "s3://warehouse/custom/first"
+		second = "s3://warehouse/custom/second/"
+	)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccIcebergTableLocationConfig(providerCfg, first, "a"),
+				Check:  resource.TestCheckResourceAttr("iceberg_table.test", "location", first),
+			},
+			{
+				ResourceName:            "iceberg_table.test",
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"server_properties", "user_properties"},
+			},
+			{
+				// A new location updates the table instead of replacing it, and
+				// its trailing slash does not cause a diff.
+				Config: testAccIcebergTableLocationConfig(providerCfg, second, "a"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("iceberg_table.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: resource.TestCheckResourceAttr("iceberg_table.test", "location", second),
+			},
+			{
+				Config:      testAccIcebergTableLocationConfig(providerCfg, "/", "a"),
+				ExpectError: regexp.MustCompile("must not be empty"),
+			},
+			{
+				// Removing location keeps the table where it is.
+				Config: testAccIcebergTableLocationConfig(providerCfg, "", "a"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				Config: testAccIcebergTableLocationConfig(providerCfg, "", "b"),
+				Check:  resource.TestCheckResourceAttr("iceberg_table.test", "location", second),
+			},
+		},
+	})
+}
+
+func testAccIcebergTableLocationConfig(providerCfg, location, owner string) string {
+	if location != "" {
+		location = fmt.Sprintf("location = %q", location)
+	}
+
+	return providerCfg + fmt.Sprintf(`
+resource "iceberg_namespace" "db_location" {
+  name = ["db_location"]
+}
+
+resource "iceberg_table" "test" {
+  namespace = iceberg_namespace.db_location.name
+  name      = "location_test"
+  %s
+  schema = {
+    fields = [
+      {
+        name     = "id"
+        type     = "long"
+        required = true
+      }
+    ]
+  }
+  user_properties = {
+    owner = %q
+  }
+}
+`, location, owner)
+}
+
+func TestCalculateLocationUpdates(t *testing.T) {
+	r := &icebergTableResource{}
+
+	cases := map[string]struct {
+		plan  types.String
+		state types.String
+		want  string
+	}{
+		"unchanged":              {plan: types.StringValue("s3://b/t"), state: types.StringValue("s3://b/t"), want: `[]`},
+		"trailing slash only":    {plan: types.StringValue("s3://b/t"), state: types.StringValue("s3://b/t/"), want: `[]`},
+		"unknown with old state": {plan: types.StringUnknown(), state: types.StringNull(), want: `[]`},
+		"changed":                {plan: types.StringValue("s3://b/new/"), state: types.StringValue("s3://b/t"), want: `[{"action":"set-location","location":"s3://b/new"}]`},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			updates := r.calculateLocationUpdates(&icebergTableResourceModel{Location: tc.plan}, &icebergTableResourceModel{Location: tc.state})
+			got, err := json.Marshal(append([]table.Update{}, updates...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("updates = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
