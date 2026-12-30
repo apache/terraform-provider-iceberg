@@ -19,11 +19,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -31,6 +33,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -46,6 +49,7 @@ type icebergTableResourceModel struct {
 	ID               types.String `tfsdk:"id"`
 	Namespace        types.List   `tfsdk:"namespace"`
 	Name             types.String `tfsdk:"name"`
+	Location         types.String `tfsdk:"location"`
 	Schema           types.Object `tfsdk:"schema"`
 	PartitionSpec    types.Object `tfsdk:"partition_spec"`
 	SortOrder        types.Object `tfsdk:"sort_order"`
@@ -85,6 +89,18 @@ func (r *icebergTableResource) Schema(_ context.Context, _ resource.SchemaReques
 				Required:    true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"location": rscschema.StringAttribute{
+				Description: "The base location of the table. If omitted, the catalog chooses it; some catalogs, such as AWS Glue, require it to create a table. Changing it updates the table in place: new files are written to the new location, and existing files are not moved.",
+				Optional:    true,
+				Computed:    true,
+				PlanModifiers: []planmodifier.String{
+					// State written before this attribute existed has a null location.
+					stringplanmodifier.UseNonNullStateForUnknown(),
+				},
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(regexp.MustCompile(`[^/]`), "must not be empty"),
 				},
 			},
 			"schema": rscschema.SingleNestedAttribute{
@@ -227,6 +243,7 @@ func (r *icebergTableResource) Create(ctx context.Context, req resource.CreateRe
 
 	createOpts := []catalog.CreateTableOpt{
 		catalog.WithProperties(userProps),
+		catalog.WithLocation(data.Location.ValueString()),
 	}
 
 	if !data.PartitionSpec.IsNull() && !data.PartitionSpec.IsUnknown() {
@@ -364,6 +381,7 @@ func (r *icebergTableResource) Update(ctx context.Context, req resource.UpdateRe
 
 	updates := make([]table.Update, 0)
 
+	updates = append(updates, r.calculateLocationUpdates(&plan, &state)...)
 	updates = append(updates, r.calculatePropertyUpdates(ctx, &plan, &state, &resp.Diagnostics)...)
 	schemaUpdates, plannedSchema := r.calculateSchemaUpdates(ctx, &plan, &state, tbl, &resp.Diagnostics)
 	updates = append(updates, schemaUpdates...)
@@ -406,6 +424,20 @@ func (r *icebergTableResource) Update(ctx context.Context, req resource.UpdateRe
 
 	diags = resp.State.Set(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
+}
+
+func (r *icebergTableResource) calculateLocationUpdates(plan, state *icebergTableResourceModel) []table.Update {
+	if plan.Location.IsNull() || plan.Location.IsUnknown() || sameLocation(plan.Location.ValueString(), state.Location.ValueString()) {
+		return nil
+	}
+
+	return []table.Update{table.NewSetLocationUpdate(strings.TrimRight(plan.Location.ValueString(), "/"))}
+}
+
+// sameLocation ignores trailing slashes, which catalog.WithLocation strips
+// when creating a table.
+func sameLocation(a, b string) bool {
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
 }
 
 func (r *icebergTableResource) calculatePropertyUpdates(ctx context.Context, plan, state *icebergTableResourceModel, diags *diag.Diagnostics) []table.Update {
@@ -651,6 +683,10 @@ func (r *icebergTableResource) syncTableToModel(ctx context.Context, tbl *table.
 	convertIcebergTableMetadataToModel(ctx, tbl, &meta, diags)
 	if diags.HasError() {
 		return
+	}
+	// Keep the configured spelling when only trailing slashes differ.
+	if !sameLocation(model.Location.ValueString(), tbl.Location()) {
+		model.Location = types.StringValue(tbl.Location())
 	}
 	model.Schema = meta.Schema
 	model.PartitionSpec = meta.PartitionSpec
